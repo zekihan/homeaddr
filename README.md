@@ -1,6 +1,7 @@
 # homeaddr
 
-Keeps firewall rules pointed at the home network's public address, which the
+Keeps firewall rules, DNS records and IP lists pointed at the home network's
+public address, which the
 ISP changes without notice. Each run detects the address once and reconciles
 every sink; a run that cannot do both safely exits non-zero and changes nothing.
 
@@ -28,6 +29,16 @@ elsewhere in the same /64 stays. Before the record moves to a new prefix, an
 informational `HomeIPv6PrefixChanged` alert goes to Alertmanager; if that
 fails, the record is not moved and the next run tries both again.
 
+**Cloudflare A record.** One A record is kept at the home IPv4 address.
+
+**Cloudflare IP list.** One account IP list keeps the home IPv4 address. Only
+items whose comment matches `-cloudflare-list-managed` belong to the sink
+(`managed-by-homeaddr` by default; widen it to adopt another updater's items).
+The address is added with that comment unless some item already holds it,
+managed items holding any other address are removed afterwards, and a changed
+list is read back to verify it. Other items, such as static addresses kept by
+Terraform, are never touched.
+
 ## Running
 
 ```sh
@@ -44,12 +55,16 @@ homeaddr -oci-nsg-id ocid1.networksecuritygroup... -oci-private-key-file /key.pe
 | IPv6 sources, comma-separated | `-sources6` | `HOMEADDR_SOURCES6` |
 | AAAA record name | `-cloudflare-aaaa` | `HOMEADDR_CF_AAAA_NAME` |
 | Its Cloudflare zone | `-cloudflare-zone` | `HOMEADDR_CF_ZONE` |
-| Cloudflare API token (zone read, DNS edit) | | `CLOUDFLARE_API_TOKEN` |
+| A record name | `-cloudflare-a` | `HOMEADDR_CF_A_NAME` |
+| IP list account ID and name | `-cloudflare-account`, `-cloudflare-list` | `HOMEADDR_CF_ACCOUNT`, `HOMEADDR_CF_LIST` |
+| Comments of the list items it owns (regular expression) | `-cloudflare-list-managed` | `HOMEADDR_CF_LIST_MANAGED` |
+| Cloudflare API token (zone read, DNS edit, account filter lists edit) | | `CLOUDFLARE_API_TOKEN` |
 | Alertmanager for prefix changes | `-alertmanager-url` | `HOMEADDR_ALERTMANAGER_URL` |
 
 Each sink runs only when configured: the OCI group needs `-oci-nsg-id`, the
-AAAA record needs `-cloudflare-aaaa`. `-dry-run` detects the addresses and reads
-the group without changing anything.
+AAAA record `-cloudflare-aaaa`, the A record `-cloudflare-a` and the IP list
+`-cloudflare-list`. `-dry-run` detects the addresses and reads the group
+without changing anything.
 
 The OCI user needs only `manage network-security-groups` in the group's
 compartment. Run it on a schedule (a Kubernetes CronJob every few minutes) and

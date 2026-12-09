@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -47,8 +48,16 @@ type config struct {
 	keyFile      string
 	zone         string
 	record       string
+	recordA      string
+	account      string
+	list         string
+	listManaged  string
 	alertmanager string
 	dryRun       bool
+}
+
+func (cfg config) ipv4Sinks() bool {
+	return cfg.nsg != "" || cfg.recordA != "" || cfg.list != ""
 }
 
 func run(logger *slog.Logger, args []string) error {
@@ -61,14 +70,23 @@ func run(logger *slog.Logger, args []string) error {
 		env("HOMEADDR_SOURCES6", strings.Join(detect.DefaultSources6, ",")),
 		"comma-separated IPv6 sources that must agree on the /64")
 	flags.StringVar(&cfg.nsg, "oci-nsg-id", os.Getenv("HOMEADDR_OCI_NSG_ID"),
-		"OCI network security group OCID (enables the IPv4 sink)")
+		"OCI network security group OCID (enables the OCI sink)")
 	flags.IntVar(&cfg.port, "oci-port", 22, "TCP port the OCI rule opens")
 	flags.StringVar(&cfg.keyFile, "oci-private-key-file", os.Getenv("OCI_PRIVATE_KEY_FILE"),
 		"OCI API signing key")
 	flags.StringVar(&cfg.zone, "cloudflare-zone", os.Getenv("HOMEADDR_CF_ZONE"),
-		"Cloudflare zone of the AAAA record")
+		"Cloudflare zone of the A and AAAA records")
 	flags.StringVar(&cfg.record, "cloudflare-aaaa", os.Getenv("HOMEADDR_CF_AAAA_NAME"),
 		"AAAA record kept in the home /64 (enables the IPv6 sink)")
+	flags.StringVar(&cfg.recordA, "cloudflare-a", os.Getenv("HOMEADDR_CF_A_NAME"),
+		"A record kept at the home address (enables that sink)")
+	flags.StringVar(&cfg.account, "cloudflare-account", os.Getenv("HOMEADDR_CF_ACCOUNT"),
+		"Cloudflare account ID of the IP list")
+	flags.StringVar(&cfg.list, "cloudflare-list", os.Getenv("HOMEADDR_CF_LIST"),
+		"Cloudflare IP list holding the home address (enables that sink)")
+	flags.StringVar(&cfg.listManaged, "cloudflare-list-managed",
+		env("HOMEADDR_CF_LIST_MANAGED", "^"+regexp.QuoteMeta(cloudflare.ListComment)+"$"),
+		"comments of the IP list items this sink owns, as a regular expression")
 	flags.StringVar(&cfg.alertmanager, "alertmanager-url", os.Getenv("HOMEADDR_ALERTMANAGER_URL"),
 		"Alertmanager to notify when the IPv6 prefix changes")
 	flags.BoolVar(&cfg.dryRun, "dry-run", false,
@@ -81,7 +99,7 @@ func run(logger *slog.Logger, args []string) error {
 		fmt.Println(version)
 		return nil
 	}
-	if cfg.nsg == "" && cfg.record == "" {
+	if !cfg.ipv4Sinks() && cfg.record == "" {
 		return errors.New("no sink configured")
 	}
 
@@ -91,7 +109,7 @@ func run(logger *slog.Logger, args []string) error {
 	logger = logger.With(slog.String("version", version))
 
 	var failures []error
-	if cfg.nsg != "" {
+	if cfg.ipv4Sinks() {
 		if err := syncIPv4(ctx, logger, client, cfg); err != nil {
 			failures = append(failures, fmt.Errorf("ipv4: %w", err))
 		}
@@ -111,6 +129,21 @@ func syncIPv4(ctx context.Context, logger *slog.Logger, client *http.Client, cfg
 	}
 	logger.InfoContext(ctx, "Address detected", slog.String("ipv4", addr.String()))
 
+	var failures []error
+	if cfg.nsg != "" {
+		if err := syncOCI(ctx, logger, cfg, addr); err != nil {
+			failures = append(failures, fmt.Errorf("oci-nsg: %w", err))
+		}
+	}
+	if cfg.recordA != "" || cfg.list != "" {
+		if err := syncCloudflare4(ctx, logger, client, cfg, addr); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func syncOCI(ctx context.Context, logger *slog.Logger, cfg config, addr netip.Addr) error {
 	key, err := os.ReadFile(cfg.keyFile)
 	if err != nil {
 		return fmt.Errorf("read OCI key: %w", err)
@@ -123,13 +156,13 @@ func syncIPv4(ctx context.Context, logger *slog.Logger, client *http.Client, cfg
 		PrivateKey:  string(key),
 	}, cfg.nsg)
 	if err != nil {
-		return fmt.Errorf("oci-nsg: %w", err)
+		return err
 	}
 	want := ocinsg.Desired(addr, cfg.port, "homeaddr")
 	if cfg.dryRun {
 		rules, err := group.List(ctx)
 		if err != nil {
-			return fmt.Errorf("oci-nsg: %w", err)
+			return err
 		}
 		current := make([]string, 0, len(rules))
 		for _, rule := range rules {
@@ -146,13 +179,98 @@ func syncIPv4(ctx context.Context, logger *slog.Logger, client *http.Client, cfg
 	}
 	changed, err := ocinsg.Reconcile(ctx, group, want)
 	if err != nil {
-		return fmt.Errorf("oci-nsg: %w", err)
+		return err
 	}
 	logger.InfoContext(
 		ctx,
 		"Sink in sync",
 		slog.String("sink", "oci-nsg"),
 		slog.String("source", want.Source),
+		slog.Bool("changed", changed),
+	)
+	return nil
+}
+
+func syncCloudflare4(
+	ctx context.Context,
+	logger *slog.Logger,
+	client *http.Client,
+	cfg config,
+	addr netip.Addr,
+) error {
+	managed, err := regexp.Compile(cfg.listManaged)
+	if err != nil {
+		return fmt.Errorf("cloudflare-list: managed comments: %w", err)
+	}
+	if cfg.dryRun {
+		return nil
+	}
+	api := &cloudflare.Client{
+		HTTP:  client,
+		Base:  cloudflare.DefaultAPI,
+		Token: os.Getenv("CLOUDFLARE_API_TOKEN"),
+	}
+	var failures []error
+	if cfg.recordA != "" {
+		if err := syncA(ctx, logger, api, cfg, addr); err != nil {
+			failures = append(failures, fmt.Errorf("cloudflare-a: %w", err))
+		}
+	}
+	if cfg.list != "" {
+		if err := syncList(ctx, logger, api, cfg, addr, managed); err != nil {
+			failures = append(failures, fmt.Errorf("cloudflare-list: %w", err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func syncA(
+	ctx context.Context,
+	logger *slog.Logger,
+	api *cloudflare.Client,
+	cfg config,
+	addr netip.Addr,
+) error {
+	if cfg.zone == "" {
+		return errors.New("cloudflare zone is required")
+	}
+	previous, changed, err := api.SyncA(ctx, cfg.zone, cfg.recordA, addr)
+	if err != nil {
+		return err
+	}
+	logger.InfoContext(
+		ctx,
+		"Sink in sync",
+		slog.String("sink", "cloudflare-a"),
+		slog.String("record", cfg.recordA),
+		slog.String("address", addr.String()),
+		slog.Bool("changed", changed),
+		slog.Bool("created", changed && !previous.IsValid()),
+	)
+	return nil
+}
+
+func syncList(
+	ctx context.Context,
+	logger *slog.Logger,
+	api *cloudflare.Client,
+	cfg config,
+	addr netip.Addr,
+	managed *regexp.Regexp,
+) error {
+	if cfg.account == "" {
+		return errors.New("cloudflare account is required")
+	}
+	changed, err := api.SyncListItem(ctx, cfg.account, cfg.list, addr, managed)
+	if err != nil {
+		return err
+	}
+	logger.InfoContext(
+		ctx,
+		"Sink in sync",
+		slog.String("sink", "cloudflare-list"),
+		slog.String("list", cfg.list),
+		slog.String("address", addr.String()),
 		slog.Bool("changed", changed),
 	)
 	return nil

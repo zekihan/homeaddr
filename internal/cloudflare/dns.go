@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"time"
 )
 
 // DefaultAPI is Cloudflare's v4 API base URL.
@@ -24,12 +25,20 @@ type Client struct {
 	HTTP  *http.Client
 	Base  string
 	Token string
+	// Poll is how often an asynchronous list change is checked; zero means
+	// once a second.
+	Poll time.Duration
 }
 
 type envelope struct {
-	Success bool            `json:"success"`
-	Errors  []apiError      `json:"errors"`
-	Result  json.RawMessage `json:"result"`
+	Success    bool            `json:"success"`
+	Errors     []apiError      `json:"errors"`
+	Result     json.RawMessage `json:"result"`
+	ResultInfo struct {
+		Cursors struct {
+			After string `json:"after"`
+		} `json:"cursors"`
+	} `json:"result_info"`
 }
 
 type apiError struct {
@@ -48,6 +57,17 @@ func (c *Client) call(
 	query url.Values,
 	body, out any,
 ) error {
+	_, err := c.page(ctx, method, path, query, body, out)
+	return err
+}
+
+// page is call that also returns the cursor of the next page, if any.
+func (c *Client) page(
+	ctx context.Context,
+	method, path string,
+	query url.Values,
+	body, out any,
+) (string, error) {
 	target := c.Base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
@@ -56,32 +76,33 @@ func (c *Client) call(
 	if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return "", err
 		}
 		reader = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var reply envelope
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil {
-		return fmt.Errorf("%s %s: HTTP %d, unreadable reply", method, path, resp.StatusCode)
+		return "", fmt.Errorf("%s %s: HTTP %d, unreadable reply", method, path, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK || !reply.Success {
-		return fmt.Errorf("%s %s: HTTP %d %v", method, path, resp.StatusCode, reply.Errors)
+		return "", fmt.Errorf("%s %s: HTTP %d %v", method, path, resp.StatusCode, reply.Errors)
 	}
+	after := reply.ResultInfo.Cursors.After
 	if out == nil {
-		return nil
+		return after, nil
 	}
-	return json.Unmarshal(reply.Result, out)
+	return after, json.Unmarshal(reply.Result, out)
 }
 
 func (c *Client) zoneID(ctx context.Context, zone string) (string, error) {
@@ -102,6 +123,21 @@ func (c *Client) zoneID(ctx context.Context, zone string) (string, error) {
 	return zones[0].ID, nil
 }
 
+// SyncA points the one A record `name` at addr. It returns the record's
+// previous address, which is invalid when the record did not exist.
+func (c *Client) SyncA(
+	ctx context.Context,
+	zone, name string,
+	addr netip.Addr,
+) (netip.Addr, bool, error) {
+	if !addr.Is4() {
+		return netip.Addr{}, false, errors.New("the A record needs an IPv4 address")
+	}
+	return c.syncRecord(ctx, zone, name, "A", addr, func(previous netip.Addr) bool {
+		return previous == addr
+	}, nil)
+}
+
 // SyncAAAA points the one AAAA record `name` at addr unless it already holds
 // an address in addr's /64; other interface IDs in the home prefix are as good
 // for every consumer and avoid needless rewrites. beforeRewrite, if set, runs
@@ -117,6 +153,19 @@ func (c *Client) SyncAAAA(
 	if !addr.Is6() || addr.Is4In6() {
 		return netip.Addr{}, false, errors.New("AAAA content must be IPv6")
 	}
+	home := netip.PrefixFrom(addr, 64).Masked()
+	return c.syncRecord(ctx, zone, name, "AAAA", addr, func(previous netip.Addr) bool {
+		return previous.Is6() && netip.PrefixFrom(previous, 64).Masked() == home
+	}, beforeRewrite)
+}
+
+func (c *Client) syncRecord(
+	ctx context.Context,
+	zone, name, kind string,
+	addr netip.Addr,
+	current func(previous netip.Addr) bool,
+	beforeRewrite func(previous netip.Addr) error,
+) (netip.Addr, bool, error) {
 	id, err := c.zoneID(ctx, zone)
 	if err != nil {
 		return netip.Addr{}, false, err
@@ -127,7 +176,7 @@ func (c *Client) SyncAAAA(
 		ctx,
 		http.MethodGet,
 		path,
-		url.Values{"type": {"AAAA"}, "name": {name}},
+		url.Values{"type": {kind}, "name": {name}},
 		nil,
 		&records,
 	)
@@ -135,7 +184,7 @@ func (c *Client) SyncAAAA(
 		return netip.Addr{}, false, err
 	}
 	desired := map[string]any{
-		"type":    "AAAA",
+		"type":    kind,
 		"name":    name,
 		"content": addr.String(),
 		"proxied": false,
@@ -146,11 +195,15 @@ func (c *Client) SyncAAAA(
 		return netip.Addr{}, true, c.call(ctx, http.MethodPost, path, nil, desired, nil)
 	case 1:
 	default:
-		return netip.Addr{}, false, fmt.Errorf("found %d AAAA records named %s", len(records), name)
+		return netip.Addr{}, false, fmt.Errorf(
+			"found %d %s records named %s",
+			len(records),
+			kind,
+			name,
+		)
 	}
 	previous, err := netip.ParseAddr(records[0].Content)
-	if err == nil &&
-		netip.PrefixFrom(previous, 64).Masked() == netip.PrefixFrom(addr, 64).Masked() {
+	if err == nil && current(previous) {
 		return previous, false, nil
 	}
 	if beforeRewrite != nil && previous.IsValid() {

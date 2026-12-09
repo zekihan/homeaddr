@@ -13,6 +13,7 @@ import (
 
 type fakeAPI struct {
 	mu      sync.Mutex
+	kind    string
 	records []record
 	writes  []string
 	bodies  []map[string]any
@@ -40,7 +41,11 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply([]record{{ID: "zone1"}})
 	case r.Method == http.MethodGet && r.URL.Path == "/zones/zone1/dns_records":
-		if r.URL.Query().Get("type") != "AAAA" || r.URL.Query().Get("name") != "home.example.com" {
+		kind := f.kind
+		if kind == "" {
+			kind = "AAAA"
+		}
+		if r.URL.Query().Get("type") != kind || r.URL.Query().Get("name") != "home.example.com" {
 			t := r.URL.Query()
 			http.Error(w, fmt.Sprint("bad query ", t), http.StatusBadRequest)
 			return
@@ -168,5 +173,53 @@ func TestSyncAAAAStopsWhenTheHookFails(t *testing.T) {
 	).SyncAAAA(t.Context(), "example.com", "home.example.com", home, hook)
 	if err == nil || changed || len(api.writes) != 0 || seen.String() != "2a00:1450:4001:80c::7" {
 		t.Fatalf("changed=%v err=%v writes=%v seen=%s", changed, err, api.writes, seen)
+	}
+}
+
+var home4 = netip.MustParseAddr("198.51.100.7")
+
+func TestSyncAKeepsTheSameAddress(t *testing.T) {
+	api := &fakeAPI{kind: "A", records: []record{{ID: "r1", Content: "198.51.100.7"}}}
+	previous, changed, err := client(
+		t,
+		api,
+	).SyncA(t.Context(), "example.com", "home.example.com", home4)
+	if err != nil || changed || previous != home4 || len(api.writes) != 0 {
+		t.Fatalf("previous=%s changed=%v err=%v writes=%v", previous, changed, err, api.writes)
+	}
+}
+
+func TestSyncARewritesAnyOtherAddress(t *testing.T) {
+	api := &fakeAPI{kind: "A", records: []record{{ID: "r1", Content: "198.51.100.8"}}}
+	previous, changed, err := client(
+		t,
+		api,
+	).SyncA(t.Context(), "example.com", "home.example.com", home4)
+	if err != nil || !changed || previous.String() != "198.51.100.8" {
+		t.Fatalf("previous=%s changed=%v err=%v", previous, changed, err)
+	}
+	if fmt.Sprint(api.writes) != "[PATCH /zones/zone1/dns_records/r1]" {
+		t.Fatalf("writes %v", api.writes)
+	}
+	body := api.bodies[0]
+	if body["content"] != home4.String() || body["proxied"] != false || body["type"] != "A" {
+		t.Fatalf("body %v", body)
+	}
+}
+
+func TestSyncARefusesIPv6AndTwoRecords(t *testing.T) {
+	api := &fakeAPI{
+		kind:    "A",
+		records: []record{{ID: "a", Content: "198.51.100.7"}, {ID: "b", Content: "198.51.100.8"}},
+	}
+	c := client(t, api)
+	if _, _, err := c.SyncA(t.Context(), "example.com", "home.example.com", home4); err == nil {
+		t.Error("accepted two records")
+	}
+	if _, _, err := c.SyncA(t.Context(), "example.com", "home.example.com", home); err == nil {
+		t.Error("accepted IPv6 content")
+	}
+	if len(api.writes) != 0 {
+		t.Fatalf("wrote %v", api.writes)
 	}
 }
