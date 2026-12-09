@@ -1,19 +1,24 @@
 // Command homeaddr writes the home network's public address to the places
-// that must follow it. One run detects the address and reconciles every sink;
-// any failure exits non-zero and leaves the sinks as they were.
+// that must follow it. One run detects each address family and reconciles
+// that family's sinks; the families fail independently, and any failure exits
+// non-zero after leaving the failed sink as it was.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/zekihan/homeaddr/internal/cfdns"
 	"github.com/zekihan/homeaddr/internal/detect"
+	"github.com/zekihan/homeaddr/internal/notify"
 	"github.com/zekihan/homeaddr/internal/ocinsg"
 )
 
@@ -22,7 +27,7 @@ var version = "dev"
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(logger, os.Args[1:]); err != nil {
-		logger.Error("Run failed", slog.String("error", err.Error()))
+		logger.ErrorContext(context.Background(), "Run failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 }
@@ -34,29 +39,40 @@ func env(name, fallback string) string {
 	return fallback
 }
 
+type config struct {
+	sources      string
+	sources6     string
+	nsg          string
+	port         int
+	keyFile      string
+	zone         string
+	record       string
+	alertmanager string
+	dryRun       bool
+}
+
 func run(logger *slog.Logger, args []string) error {
+	var cfg config
 	flags := flag.NewFlagSet("homeaddr", flag.ContinueOnError)
-	sources := flags.String(
-		"sources",
+	flags.StringVar(&cfg.sources, "sources",
 		env("HOMEADDR_SOURCES", strings.Join(detect.DefaultSources, ",")),
-		"comma-separated address sources that must agree",
-	)
-	nsg := flags.String(
-		"oci-nsg-id",
-		os.Getenv("HOMEADDR_OCI_NSG_ID"),
-		"OCI network security group OCID",
-	)
-	port := flags.Int("oci-port", 22, "TCP port the OCI rule opens")
-	keyFile := flags.String(
-		"oci-private-key-file",
-		os.Getenv("OCI_PRIVATE_KEY_FILE"),
-		"OCI API signing key",
-	)
-	dryRun := flags.Bool(
-		"dry-run",
-		false,
-		"detect the address and read the sinks without changing them",
-	)
+		"comma-separated IPv4 sources that must agree")
+	flags.StringVar(&cfg.sources6, "sources6",
+		env("HOMEADDR_SOURCES6", strings.Join(detect.DefaultSources6, ",")),
+		"comma-separated IPv6 sources that must agree on the /64")
+	flags.StringVar(&cfg.nsg, "oci-nsg-id", os.Getenv("HOMEADDR_OCI_NSG_ID"),
+		"OCI network security group OCID (enables the IPv4 sink)")
+	flags.IntVar(&cfg.port, "oci-port", 22, "TCP port the OCI rule opens")
+	flags.StringVar(&cfg.keyFile, "oci-private-key-file", os.Getenv("OCI_PRIVATE_KEY_FILE"),
+		"OCI API signing key")
+	flags.StringVar(&cfg.zone, "cloudflare-zone", os.Getenv("HOMEADDR_CF_ZONE"),
+		"Cloudflare zone of the AAAA record")
+	flags.StringVar(&cfg.record, "cloudflare-aaaa", os.Getenv("HOMEADDR_CF_AAAA_NAME"),
+		"AAAA record kept in the home /64 (enables the IPv6 sink)")
+	flags.StringVar(&cfg.alertmanager, "alertmanager-url", os.Getenv("HOMEADDR_ALERTMANAGER_URL"),
+		"Alertmanager to notify when the IPv6 prefix changes")
+	flags.BoolVar(&cfg.dryRun, "dry-run", false,
+		"detect the addresses and read the sinks without changing them")
 	showVersion := flags.Bool("version", false, "print the version")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -65,22 +81,37 @@ func run(logger *slog.Logger, args []string) error {
 		fmt.Println(version)
 		return nil
 	}
+	if cfg.nsg == "" && cfg.record == "" {
+		return errors.New("no sink configured")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	client := &http.Client{Timeout: 15 * time.Second}
+	logger = logger.With(slog.String("version", version))
 
-	addr, err := detect.IPv4(ctx, client, strings.Split(*sources, ","))
+	var failures []error
+	if cfg.nsg != "" {
+		if err := syncIPv4(ctx, logger, client, cfg); err != nil {
+			failures = append(failures, fmt.Errorf("ipv4: %w", err))
+		}
+	}
+	if cfg.record != "" {
+		if err := syncIPv6(ctx, logger, client, cfg); err != nil {
+			failures = append(failures, fmt.Errorf("ipv6: %w", err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func syncIPv4(ctx context.Context, logger *slog.Logger, client *http.Client, cfg config) error {
+	addr, err := detect.IPv4(ctx, client, strings.Split(cfg.sources, ","))
 	if err != nil {
 		return fmt.Errorf("detect: %w", err)
 	}
-	logger.Info(
-		"Address detected",
-		slog.String("ipv4", addr.String()),
-		slog.String("version", version),
-	)
+	logger.InfoContext(ctx, "Address detected", slog.String("ipv4", addr.String()))
 
-	key, err := os.ReadFile(*keyFile)
+	key, err := os.ReadFile(cfg.keyFile)
 	if err != nil {
 		return fmt.Errorf("read OCI key: %w", err)
 	}
@@ -90,12 +121,12 @@ func run(logger *slog.Logger, args []string) error {
 		Fingerprint: os.Getenv("OCI_FINGERPRINT"),
 		Region:      os.Getenv("OCI_REGION"),
 		PrivateKey:  string(key),
-	}, *nsg)
+	}, cfg.nsg)
 	if err != nil {
 		return fmt.Errorf("oci-nsg: %w", err)
 	}
-	want := ocinsg.Desired(addr, *port, "homeaddr")
-	if *dryRun {
+	want := ocinsg.Desired(addr, cfg.port, "homeaddr")
+	if cfg.dryRun {
 		rules, err := group.List(ctx)
 		if err != nil {
 			return fmt.Errorf("oci-nsg: %w", err)
@@ -104,7 +135,8 @@ func run(logger *slog.Logger, args []string) error {
 		for _, rule := range rules {
 			current = append(current, rule.Source)
 		}
-		logger.Info(
+		logger.InfoContext(
+			ctx,
 			"Dry run",
 			slog.String("sink", "oci-nsg"),
 			slog.String("want", want.Source),
@@ -116,11 +148,59 @@ func run(logger *slog.Logger, args []string) error {
 	if err != nil {
 		return fmt.Errorf("oci-nsg: %w", err)
 	}
-	logger.Info(
+	logger.InfoContext(
+		ctx,
 		"Sink in sync",
 		slog.String("sink", "oci-nsg"),
 		slog.String("source", want.Source),
 		slog.Bool("changed", changed),
+	)
+	return nil
+}
+
+func syncIPv6(ctx context.Context, logger *slog.Logger, client *http.Client, cfg config) error {
+	addr, err := detect.IPv6(ctx, client, strings.Split(cfg.sources6, ","))
+	if err != nil {
+		return fmt.Errorf("detect: %w", err)
+	}
+	prefix := detect.Prefix64(addr)
+	logger.InfoContext(ctx, "Address detected", slog.String("ipv6Prefix", prefix.String()))
+	if cfg.dryRun {
+		return nil
+	}
+	if cfg.zone == "" {
+		return errors.New("cloudflare zone is required")
+	}
+	dns := &cfdns.Client{
+		HTTP:  client,
+		Base:  cfdns.DefaultAPI,
+		Token: os.Getenv("CLOUDFLARE_API_TOKEN"),
+	}
+	manager := &notify.Alertmanager{HTTP: client, URL: cfg.alertmanager}
+	announce := func(previous netip.Addr) error {
+		if cfg.alertmanager == "" {
+			return nil
+		}
+		return manager.Send(ctx, notify.Event{
+			Name:    "HomeIPv6PrefixChanged",
+			Summary: "The home IPv6 prefix changed",
+			Description: fmt.Sprintf("%s moved from %s to %s.",
+				cfg.record, detect.Prefix64(previous), prefix),
+			Lasts: time.Hour,
+		})
+	}
+	previous, changed, err := dns.SyncAAAA(ctx, cfg.zone, cfg.record, addr, announce)
+	if err != nil {
+		return fmt.Errorf("cloudflare-aaaa: %w", err)
+	}
+	logger.InfoContext(
+		ctx,
+		"Sink in sync",
+		slog.String("sink", "cloudflare-aaaa"),
+		slog.String("record", cfg.record),
+		slog.String("prefix", prefix.String()),
+		slog.Bool("changed", changed),
+		slog.Bool("created", changed && !previous.IsValid()),
 	)
 	return nil
 }

@@ -1,4 +1,4 @@
-// Package detect finds the home network's public IPv4 address.
+// Package detect finds the home network's public IPv4 address and IPv6 /64.
 package detect
 
 import (
@@ -12,11 +12,17 @@ import (
 	"strings"
 )
 
-// DefaultSources must all answer with the same address before anything is
-// written.
+// DefaultSources must all answer with the same IPv4 address before anything
+// is written.
 var DefaultSources = []string{
 	"https://1.1.1.1/cdn-cgi/trace",
 	"https://api.ipify.org",
+}
+
+// DefaultSources6 must all answer from the same IPv6 /64.
+var DefaultSources6 = []string{
+	"https://[2606:4700:4700::1111]/cdn-cgi/trace",
+	"https://api6.ipify.org",
 }
 
 const maxBody = 4096
@@ -37,48 +43,80 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/3"),
 }
 
+var (
+	globalUnicast6 = netip.MustParsePrefix("2000::/3")
+	documentation6 = netip.MustParsePrefix("2001:db8::/32")
+)
+
 // IPv4 asks every source and returns the address only if all of them agree.
 func IPv4(ctx context.Context, client *http.Client, sources []string) (netip.Addr, error) {
+	return agree(ctx, client, sources, Parse, func(a, b netip.Addr) bool { return a == b })
+}
+
+// IPv6 asks every source and returns the first address only if every answer
+// lies in the same /64. Hosts behind the same router may present different
+// interface IDs, but never a different prefix.
+func IPv6(ctx context.Context, client *http.Client, sources []string) (netip.Addr, error) {
+	return agree(ctx, client, sources, Parse6, func(a, b netip.Addr) bool {
+		return Prefix64(a) == Prefix64(b)
+	})
+}
+
+// Prefix64 is the /64 an IPv6 address belongs to.
+func Prefix64(addr netip.Addr) netip.Prefix {
+	return netip.PrefixFrom(addr, 64).Masked()
+}
+
+func agree(
+	ctx context.Context,
+	client *http.Client,
+	sources []string,
+	parse func(string) (netip.Addr, error),
+	same func(a, b netip.Addr) bool,
+) (netip.Addr, error) {
 	if len(sources) == 0 {
 		return netip.Addr{}, errors.New("no address sources configured")
 	}
 	var agreed netip.Addr
 	for _, source := range sources {
-		addr, err := fetch(ctx, client, source)
+		body, err := fetch(ctx, client, source)
 		if err != nil {
 			return netip.Addr{}, fmt.Errorf("%s: %w", source, err)
 		}
-		if agreed.IsValid() && addr != agreed {
+		addr, err := parse(body)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("%s: %w", source, err)
+		}
+		if !agreed.IsValid() {
+			agreed = addr
+		} else if !same(agreed, addr) {
 			return netip.Addr{}, fmt.Errorf("sources disagree: %s and %s", agreed, addr)
 		}
-		agreed = addr
 	}
 	return agreed, nil
 }
 
-func fetch(ctx context.Context, client *http.Client, source string) (netip.Addr, error) {
+func fetch(ctx context.Context, client *http.Client, source string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return netip.Addr{}, err
+		return "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return netip.Addr{}, err
+		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return netip.Addr{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
-		return netip.Addr{}, err
+		return "", err
 	}
-	return Parse(string(body))
+	return string(body), nil
 }
 
-// Parse reads a bare address or a Cloudflare trace (`ip=` line) and accepts
-// only a public IPv4 address.
-func Parse(body string) (netip.Addr, error) {
+func address(body string) (netip.Addr, error) {
 	text := strings.TrimSpace(body)
 	scanner := bufio.NewScanner(strings.NewReader(body))
 	for scanner.Scan() {
@@ -91,6 +129,16 @@ func Parse(body string) (netip.Addr, error) {
 	if err != nil {
 		return netip.Addr{}, errors.New("response is not an IP address")
 	}
+	return addr, nil
+}
+
+// Parse reads a bare address or a Cloudflare trace (`ip=` line) and accepts
+// only a public IPv4 address.
+func Parse(body string) (netip.Addr, error) {
+	addr, err := address(body)
+	if err != nil {
+		return netip.Addr{}, err
+	}
 	addr = addr.Unmap()
 	if !addr.Is4() {
 		return netip.Addr{}, fmt.Errorf("%s is not IPv4", addr)
@@ -99,6 +147,21 @@ func Parse(body string) (netip.Addr, error) {
 		if prefix.Contains(addr) {
 			return netip.Addr{}, fmt.Errorf("%s is not a public address", addr)
 		}
+	}
+	return addr, nil
+}
+
+// Parse6 is Parse for a global unicast IPv6 address.
+func Parse6(body string) (netip.Addr, error) {
+	addr, err := address(body)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("%s is not IPv6", addr)
+	}
+	if !globalUnicast6.Contains(addr) || documentation6.Contains(addr) {
+		return netip.Addr{}, fmt.Errorf("%s is not a public address", addr)
 	}
 	return addr, nil
 }

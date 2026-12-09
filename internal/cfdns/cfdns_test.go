@@ -1,0 +1,172 @@
+package cfdns
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"sync"
+	"testing"
+)
+
+type fakeAPI struct {
+	mu      sync.Mutex
+	records []record
+	writes  []string
+	bodies  []map[string]any
+}
+
+func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer token" {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"success":false,"errors":[{"code":10000,"message":"auth"}]}`)
+		return
+	}
+	reply := func(result any) {
+		encoded, _ := json.Marshal(
+			map[string]any{"success": true, "errors": []any{}, "result": result},
+		)
+		_, _ = w.Write(encoded)
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/zones":
+		if r.URL.Query().Get("name") != "example.com" {
+			reply([]any{})
+			return
+		}
+		reply([]record{{ID: "zone1"}})
+	case r.Method == http.MethodGet && r.URL.Path == "/zones/zone1/dns_records":
+		if r.URL.Query().Get("type") != "AAAA" || r.URL.Query().Get("name") != "home.example.com" {
+			t := r.URL.Query()
+			http.Error(w, fmt.Sprint("bad query ", t), http.StatusBadRequest)
+			return
+		}
+		reply(f.records)
+	default:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.writes = append(f.writes, r.Method+" "+r.URL.Path)
+		f.bodies = append(f.bodies, body)
+		reply(map[string]any{})
+	}
+}
+
+func client(t *testing.T, api *fakeAPI) *Client {
+	t.Helper()
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+	return &Client{HTTP: server.Client(), Base: server.URL, Token: "token"}
+}
+
+var home = netip.MustParseAddr("2a00:1450:4001:80b::1")
+
+func TestSyncAAAAKeepsAnAddressInTheSamePrefix(t *testing.T) {
+	api := &fakeAPI{records: []record{{ID: "r1", Content: "2a00:1450:4001:80b:9702::5eb9"}}}
+	previous, changed, err := client(
+		t,
+		api,
+	).SyncAAAA(t.Context(), "example.com", "home.example.com", home, nil)
+	if err != nil || changed || previous.String() != "2a00:1450:4001:80b:9702::5eb9" {
+		t.Fatalf("previous=%s changed=%v err=%v", previous, changed, err)
+	}
+	if len(api.writes) != 0 {
+		t.Fatalf("wrote %v", api.writes)
+	}
+}
+
+func TestSyncAAAARewritesANewPrefix(t *testing.T) {
+	api := &fakeAPI{records: []record{{ID: "r1", Content: "2a00:1450:4001:80c::7"}}}
+	previous, changed, err := client(
+		t,
+		api,
+	).SyncAAAA(t.Context(), "example.com", "home.example.com", home, nil)
+	if err != nil || !changed || previous.String() != "2a00:1450:4001:80c::7" {
+		t.Fatalf("previous=%s changed=%v err=%v", previous, changed, err)
+	}
+	if fmt.Sprint(api.writes) != "[PATCH /zones/zone1/dns_records/r1]" {
+		t.Fatalf("writes %v", api.writes)
+	}
+	body := api.bodies[0]
+	if body["content"] != home.String() || body["proxied"] != false || body["type"] != "AAAA" {
+		t.Fatalf("body %v", body)
+	}
+}
+
+func TestSyncAAAACreatesAMissingRecord(t *testing.T) {
+	api := &fakeAPI{}
+	previous, changed, err := client(
+		t,
+		api,
+	).SyncAAAA(t.Context(), "example.com", "home.example.com", home, nil)
+	if err != nil || !changed || previous.IsValid() {
+		t.Fatalf("previous=%s changed=%v err=%v", previous, changed, err)
+	}
+	if fmt.Sprint(api.writes) != "[POST /zones/zone1/dns_records]" {
+		t.Fatalf("writes %v", api.writes)
+	}
+}
+
+func TestSyncAAAARefusesAmbiguousOrInvalidInput(t *testing.T) {
+	api := &fakeAPI{records: []record{{ID: "a", Content: "2a00::1"}, {ID: "b", Content: "2a00::2"}}}
+	c := client(t, api)
+	if _, _, err := c.SyncAAAA(
+		t.Context(),
+		"example.com",
+		"home.example.com",
+		home,
+		nil,
+	); err == nil {
+		t.Error("accepted two records")
+	}
+	if _, _, err := c.SyncAAAA(
+		t.Context(),
+		"missing.example",
+		"home.example.com",
+		home,
+		nil,
+	); err == nil {
+		t.Error("accepted an unknown zone")
+	}
+	if _, _, err := c.SyncAAAA(
+		t.Context(),
+		"example.com",
+		"home.example.com",
+		netip.MustParseAddr("198.41.0.4"),
+		nil,
+	); err == nil {
+		t.Error("accepted IPv4 content")
+	}
+	c.Token = "wrong"
+	if _, _, err := c.SyncAAAA(
+		t.Context(),
+		"example.com",
+		"home.example.com",
+		home,
+		nil,
+	); err == nil {
+		t.Error("accepted a rejected token")
+	}
+	if len(api.writes) != 0 {
+		t.Fatalf("wrote %v", api.writes)
+	}
+}
+
+func TestSyncAAAAStopsWhenTheHookFails(t *testing.T) {
+	api := &fakeAPI{records: []record{{ID: "r1", Content: "2a00:1450:4001:80c::7"}}}
+	var seen netip.Addr
+	hook := func(previous netip.Addr) error {
+		seen = previous
+		return errors.New("notify failed")
+	}
+	_, changed, err := client(
+		t,
+		api,
+	).SyncAAAA(t.Context(), "example.com", "home.example.com", home, hook)
+	if err == nil || changed || len(api.writes) != 0 || seen.String() != "2a00:1450:4001:80c::7" {
+		t.Fatalf("changed=%v err=%v writes=%v seen=%s", changed, err, api.writes, seen)
+	}
+}

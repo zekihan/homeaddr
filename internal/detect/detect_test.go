@@ -62,3 +62,41 @@ func TestIPv4RequiresAgreement(t *testing.T) {
 		}
 	}
 }
+
+func TestParse6(t *testing.T) {
+	for body, want := range map[string]string{
+		"2a00:1450:4001:80b::200e\n":          "2a00:1450:4001:80b::200e",
+		"fl=1\nip=2606:4700:4700::1111\nts=1": "2606:4700:4700::1111",
+	} {
+		got, err := Parse6(body)
+		if err != nil || got.String() != want {
+			t.Errorf("Parse6(%q) = %v, %v; want %s", body, got, err, want)
+		}
+	}
+	for _, body := range []string{
+		"", "198.41.0.4", "::ffff:8.8.8.8", "fd12:3456:789a::1", "fe80::1",
+		"::1", "2001:db8::1", "ff02::1", "2a00:1450::1%eth0",
+	} {
+		if got, err := Parse6(body); err == nil {
+			t.Errorf("Parse6(%q) accepted %s", body, got)
+		}
+	}
+}
+
+func TestIPv6AgreesOnThePrefix(t *testing.T) {
+	ctx := t.Context()
+	one := source(t, http.StatusOK, "ip=2a00:1450:4001:80b::1\n")
+	sameNet := source(t, http.StatusOK, "2a00:1450:4001:80b:abcd::9")
+	otherNet := source(t, http.StatusOK, "2a00:1450:4001:80c::1")
+
+	got, err := IPv6(ctx, http.DefaultClient, []string{one, sameNet})
+	if err != nil || got.String() != "2a00:1450:4001:80b::1" {
+		t.Fatalf("same /64: %v, %v", got, err)
+	}
+	if got, err := IPv6(ctx, http.DefaultClient, []string{one, otherNet}); err == nil {
+		t.Errorf("different /64 accepted: %s", got)
+	}
+	if Prefix64(got).String() != "2a00:1450:4001:80b::/64" {
+		t.Errorf("Prefix64 = %s", Prefix64(got))
+	}
+}

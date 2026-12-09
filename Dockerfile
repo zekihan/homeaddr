@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags=
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 LABEL org.opencontainers.image.source="https://github.com/zekihan/homeaddr" \
       org.opencontainers.image.title="homeaddr" \
-      org.opencontainers.image.description="Keeps firewall rules pointed at the home network's public address" \
+      org.opencontainers.image.description="Keeps firewall rules and DNS records pointed at the home network's public address" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /homeaddr /usr/local/bin/homeaddr
 COPY LICENSE /LICENSE
