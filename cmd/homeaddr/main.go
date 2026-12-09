@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zekihan/homeaddr/internal/cfdns"
+	"github.com/zekihan/homeaddr/internal/cloudflare"
 	"github.com/zekihan/homeaddr/internal/detect"
 	"github.com/zekihan/homeaddr/internal/notify"
 	"github.com/zekihan/homeaddr/internal/ocinsg"
@@ -171,9 +171,9 @@ func syncIPv6(ctx context.Context, logger *slog.Logger, client *http.Client, cfg
 	if cfg.zone == "" {
 		return errors.New("cloudflare zone is required")
 	}
-	dns := &cfdns.Client{
+	dns := &cloudflare.Client{
 		HTTP:  client,
-		Base:  cfdns.DefaultAPI,
+		Base:  cloudflare.DefaultAPI,
 		Token: os.Getenv("CLOUDFLARE_API_TOKEN"),
 	}
 	manager := &notify.Alertmanager{HTTP: client, URL: cfg.alertmanager}

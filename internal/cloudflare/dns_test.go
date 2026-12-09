@@ -1,4 +1,4 @@
-package cfdns
+package cloudflare
 
 import (
 	"encoding/json"

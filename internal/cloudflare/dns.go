@@ -1,5 +1,6 @@
-// Package cfdns keeps a Cloudflare DNS record inside the home network.
-package cfdns
+// Package cloudflare keeps Cloudflare DNS records and IP list items at the
+// home address.
+package cloudflare
 
 import (
 	"bytes"
