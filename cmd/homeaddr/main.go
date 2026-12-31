@@ -198,25 +198,29 @@ func syncCloudflare4(
 	cfg config,
 	addr netip.Addr,
 ) error {
-	managed, err := regexp.Compile(cfg.listManaged)
-	if err != nil {
-		return fmt.Errorf("cloudflare-list: managed comments: %w", err)
+	var failures []error
+	var managed *regexp.Regexp
+	if cfg.list != "" {
+		var err error
+		managed, err = regexp.Compile(cfg.listManaged)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("cloudflare-list: managed comments: %w", err))
+		}
 	}
 	if cfg.dryRun {
-		return nil
+		return errors.Join(failures...)
 	}
 	api := &cloudflare.Client{
 		HTTP:  client,
 		Base:  cloudflare.DefaultAPI,
 		Token: os.Getenv("CLOUDFLARE_API_TOKEN"),
 	}
-	var failures []error
 	if cfg.recordA != "" {
 		if err := syncA(ctx, logger, api, cfg, addr); err != nil {
 			failures = append(failures, fmt.Errorf("cloudflare-a: %w", err))
 		}
 	}
-	if cfg.list != "" {
+	if managed != nil {
 		if err := syncList(ctx, logger, api, cfg, addr, managed); err != nil {
 			failures = append(failures, fmt.Errorf("cloudflare-list: %w", err))
 		}
