@@ -1,7 +1,7 @@
 // Command homeaddr writes the home network's public address to the places
 // that must follow it. One run detects each address family and reconciles
-// that family's sinks; the families fail independently, and any failure exits
-// non-zero after leaving the failed sink as it was.
+// that family's sinks. The families fail independently. Any failure exits
+// non-zero and the next run retries from the current state.
 package main
 
 import (

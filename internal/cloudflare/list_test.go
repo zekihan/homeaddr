@@ -21,13 +21,14 @@ const (
 var managed = regexp.MustCompile(`^managed-by-(homeaddr|cloudflare-ddns)$`)
 
 type fakeLists struct {
-	mu       sync.Mutex
-	items    []listItem
-	writes   []string
-	nextID   int
-	pending  map[string]int
-	failOps  bool
-	skipAdds bool
+	mu         sync.Mutex
+	items      []listItem
+	writes     []string
+	nextID     int
+	pending    map[string]int
+	failOps    bool
+	skipAdds   bool
+	failRemove bool
 }
 
 func (f *fakeLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +79,11 @@ func (f *fakeLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		operation()
 	case r.Method == http.MethodDelete && r.URL.Path == itemsPath:
+		if f.failRemove {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			reply(nil, "")
+			return
+		}
 		var body struct {
 			Items []map[string]string `json:"items"`
 		}
@@ -162,11 +168,51 @@ func TestSyncListItemKeepsOldItemsWhenTheAddFails(t *testing.T) {
 	}
 }
 
+func TestSyncListItemKeepsOldItemsUntilTheAddIsVisible(t *testing.T) {
+	api := &fakeLists{
+		items:    []listItem{{ID: "old", IP: "198.51.100.8", Comment: ListComment}},
+		skipAdds: true,
+	}
+	c := listClient(t, api)
+	if _, err := c.SyncListItem(t.Context(), "acct", "my_ips", home4, managed); err == nil {
+		t.Fatal("accepted a missing replacement")
+	}
+	if len(api.items) != 1 || api.items[0].ID != "old" {
+		t.Fatalf("lost the old item: writes=%v", api.writes)
+	}
+
+	api.skipAdds = false
+	changed, err := c.SyncListItem(t.Context(), "acct", "my_ips", home4, managed)
+	if err != nil || !changed || len(api.items) != 1 || api.items[0].IP != home4.String() {
+		t.Fatalf("retry changed=%v err=%v writes=%v", changed, err, api.writes)
+	}
+}
+
 func TestSyncListItemVerifiesTheResult(t *testing.T) {
 	api := &fakeLists{skipAdds: true}
 	changed, err := listClient(t, api).SyncListItem(t.Context(), "acct", "my_ips", home4, managed)
 	if err == nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSyncListItemRetriesOnlyTheFailedCleanup(t *testing.T) {
+	api := &fakeLists{
+		items:      []listItem{{ID: "old", IP: "198.51.100.8", Comment: ListComment}},
+		failRemove: true,
+	}
+	c := listClient(t, api)
+	for _, wantChanged := range []bool{true, false} {
+		changed, err := c.SyncListItem(t.Context(), "acct", "my_ips", home4, managed)
+		if err == nil || changed != wantChanged || len(api.items) != 2 {
+			t.Fatalf("changed=%v want=%v err=%v writes=%v", changed, wantChanged, err, api.writes)
+		}
+	}
+
+	api.failRemove = false
+	changed, err := c.SyncListItem(t.Context(), "acct", "my_ips", home4, managed)
+	if err != nil || !changed || len(api.items) != 1 || api.items[0].IP != home4.String() {
+		t.Fatalf("retry changed=%v err=%v writes=%v", changed, err, api.writes)
 	}
 }
 
