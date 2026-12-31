@@ -72,6 +72,9 @@ func (a *Alertmanager) Send(ctx context.Context, event Event) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Request != nil && resp.Request.Method != http.MethodPost {
+		return fmt.Errorf("alertmanager redirected POST to %s", resp.Request.Method)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("alertmanager returned HTTP %d", resp.StatusCode)
 	}

@@ -221,6 +221,26 @@ func TestSyncAReportsFailedCreate(t *testing.T) {
 	}
 }
 
+func TestCallRejectsAWriteRedirectedToGet(t *testing.T) {
+	var method string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dns_records" {
+			http.Redirect(w, r, "/dns_records/", http.StatusMovedPermanently)
+			return
+		}
+		method = r.Method
+		fmt.Fprint(w, `{"success":true,"result":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	c := &Client{HTTP: server.Client(), Base: server.URL}
+	err := c.call(t.Context(), http.MethodPost, "/dns_records", nil, map[string]string{
+		"type": "A", "content": home4.String(),
+	}, nil)
+	if method != http.MethodGet || err == nil {
+		t.Fatalf("final method=%s err=%v, want a failed write", method, err)
+	}
+}
+
 func TestSyncAKeepsTheSameAddress(t *testing.T) {
 	api := &fakeAPI{kind: "A", records: []record{{ID: "r1", Content: "198.51.100.7"}}}
 	previous, changed, err := client(

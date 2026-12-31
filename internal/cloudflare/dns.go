@@ -91,6 +91,9 @@ func (c *Client) page(
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Request != nil && resp.Request.Method != method {
+		return "", fmt.Errorf("%s %s: redirected to %s", method, path, resp.Request.Method)
+	}
 	var reply envelope
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil {
 		return "", fmt.Errorf("%s %s: HTTP %d, unreadable reply", method, path, resp.StatusCode)
