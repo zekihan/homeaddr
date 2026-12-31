@@ -91,6 +91,9 @@ func (c *Client) page(
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Request != nil && resp.Request.Method != method {
+		return "", fmt.Errorf("%s %s: redirected to %s", method, path, resp.Request.Method)
+	}
 	var reply envelope
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil {
 		return "", fmt.Errorf("%s %s: HTTP %d, unreadable reply", method, path, resp.StatusCode)
@@ -192,7 +195,8 @@ func (c *Client) syncRecord(
 	}
 	switch len(records) {
 	case 0:
-		return netip.Addr{}, true, c.call(ctx, http.MethodPost, path, nil, desired, nil)
+		err = c.call(ctx, http.MethodPost, path, nil, desired, nil)
+		return netip.Addr{}, err == nil, err
 	case 1:
 	default:
 		return netip.Addr{}, false, fmt.Errorf(
@@ -202,11 +206,17 @@ func (c *Client) syncRecord(
 			name,
 		)
 	}
+	if records[0].ID == "" {
+		return netip.Addr{}, false, fmt.Errorf("missing ID for %s record %s", kind, name)
+	}
 	previous, err := netip.ParseAddr(records[0].Content)
-	if err == nil && current(previous) {
+	if err != nil || previous.Is4() != addr.Is4() {
+		return netip.Addr{}, false, fmt.Errorf("invalid content for %s record %s", kind, name)
+	}
+	if current(previous) {
 		return previous, false, nil
 	}
-	if beforeRewrite != nil && previous.IsValid() {
+	if beforeRewrite != nil {
 		if err := beforeRewrite(previous); err != nil {
 			return previous, false, err
 		}

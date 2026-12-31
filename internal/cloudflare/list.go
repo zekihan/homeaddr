@@ -36,8 +36,8 @@ type operation struct {
 // SyncListItem keeps addr in the account's IP list named list. The items whose
 // comment matches managed belong to this sink; every other item is left
 // alone. The home address is added first, with ListComment, unless some item
-// already holds it; managed items holding any other address are removed after
-// that. A changed list is read back to verify the result.
+// already holds it. Only after the address is visible are stale managed items
+// removed. A changed list is read back to verify the result.
 func (c *Client) SyncListItem(
 	ctx context.Context,
 	account, list string,
@@ -55,24 +55,30 @@ func (c *Client) SyncListItem(
 	if err != nil {
 		return false, err
 	}
-	if present && len(stale) == 0 {
-		return false, nil
-	}
-	if !present {
+	added := !present
+	if added {
 		items := []map[string]string{{"ip": addr.String(), "comment": ListComment}}
 		if err := c.bulk(ctx, account, http.MethodPost, base+"/items", items); err != nil {
 			return false, fmt.Errorf("add %s: %w", addr, err)
 		}
+		present, stale, err = c.compare(ctx, base, addr, managed)
+		if err != nil {
+			return true, fmt.Errorf("verify added item: %w", err)
+		}
+		if !present {
+			return true, errors.New("home address missing after add")
+		}
 	}
-	if len(stale) > 0 {
-		ids := make([]map[string]string, 0, len(stale))
-		for _, item := range stale {
-			ids = append(ids, map[string]string{"id": item.ID})
-		}
-		body := map[string]any{"items": ids}
-		if err := c.bulk(ctx, account, http.MethodDelete, base+"/items", body); err != nil {
-			return true, fmt.Errorf("remove stale items: %w", err)
-		}
+	if len(stale) == 0 {
+		return added, nil
+	}
+	ids := make([]map[string]string, 0, len(stale))
+	for _, item := range stale {
+		ids = append(ids, map[string]string{"id": item.ID})
+	}
+	body := map[string]any{"items": ids}
+	if err := c.bulk(ctx, account, http.MethodDelete, base+"/items", body); err != nil {
+		return added, fmt.Errorf("remove stale items: %w", err)
 	}
 	present, stale, err = c.compare(ctx, base, addr, managed)
 	if err != nil {
@@ -119,6 +125,7 @@ func (c *Client) compare(
 		stale   []listItem
 		cursor  string
 	)
+	seen := make(map[string]struct{})
 	for {
 		query := url.Values{"per_page": {"500"}}
 		if cursor != "" {
@@ -136,9 +143,13 @@ func (c *Client) compare(
 				stale = append(stale, item)
 			}
 		}
-		if next == "" || len(items) == 0 {
+		if next == "" {
 			return present, stale, nil
 		}
+		if _, repeated := seen[next]; repeated {
+			return false, nil, errors.New("repeated cursor while reading IP list")
+		}
+		seen[next] = struct{}{}
 		cursor = next
 	}
 }

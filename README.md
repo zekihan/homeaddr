@@ -1,9 +1,10 @@
 # homeaddr
 
 Keeps firewall rules, DNS records and IP lists pointed at the home network's
-public address, which the
-ISP changes without notice. Each run detects the address once and reconciles
-every sink; a run that cannot do both safely exits non-zero and changes nothing.
+public address, which the ISP changes without notice. Each run detects each
+configured address family once. Failed detection leaves that family's sinks
+untouched. Any failure exits non-zero. Successful changes remain in place,
+so the next run can retry unfinished work from the current state.
 
 ## Detection
 
@@ -20,8 +21,8 @@ addresses count. The two families are detected and written independently.
 
 **OCI network security group.** The group is dedicated to this tool. It ends
 up holding exactly one rule: stateful ingress TCP to one port from the home
-`/32`. A new address is added before the old rule is removed, and the group is
-read back afterwards to verify the result.
+`/32`. The new rule must appear in the group before the old rule is removed.
+The group is read back after cleanup to verify the result.
 
 **Cloudflare AAAA record.** One AAAA record is kept inside the home /64. It is
 rewritten only when its address leaves the prefix, so an address chosen
@@ -34,10 +35,10 @@ fails, the record is not moved and the next run tries both again.
 **Cloudflare IP list.** One account IP list keeps the home IPv4 address. Only
 items whose comment matches `-cloudflare-list-managed` belong to the sink
 (`managed-by-homeaddr` by default; widen it to adopt another updater's items).
-The address is added with that comment unless some item already holds it,
-managed items holding any other address are removed afterwards, and a changed
-list is read back to verify it. Other items, such as static addresses kept by
-Terraform, are never touched.
+The address is added with that comment unless some item already holds it.
+Once the address is visible in the list, managed items holding any other
+address are removed and the list is read back to verify it. Other items,
+such as static addresses kept by Terraform, are never touched.
 
 ## Running
 

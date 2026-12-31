@@ -54,3 +54,30 @@ func TestSendReportsRejection(t *testing.T) {
 		t.Fatal("accepted an empty URL")
 	}
 }
+
+func TestSendRequiresAPostAfterRedirect(t *testing.T) {
+	for status, wantMethod := range map[int]string{
+		http.StatusMovedPermanently:  http.MethodGet,
+		http.StatusTemporaryRedirect: http.MethodPost,
+	} {
+		var method string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v2/alerts" {
+				http.Redirect(w, r, "/api/v2/alerts/", status)
+				return
+			}
+			method = r.Method
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+		manager := &Alertmanager{
+			HTTP: server.Client(),
+			URL:  server.URL,
+			Now:  func() time.Time { return time.Unix(100, 0) },
+		}
+		err := manager.Send(t.Context(), Event{Name: "X", Lasts: time.Hour})
+		if method != wantMethod || (err == nil) != (wantMethod == http.MethodPost) {
+			t.Errorf("redirect %d: final method=%s err=%v", status, method, err)
+		}
+	}
+}
