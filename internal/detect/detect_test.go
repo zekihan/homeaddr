@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -59,6 +60,29 @@ func TestIPv4RequiresAgreement(t *testing.T) {
 			t.Errorf("%s: accepted %s", name, got)
 		} else if name == "disagree" && !strings.Contains(err.Error(), "disagree") {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestIPv4RequiresCompleteSourceReplies(t *testing.T) {
+	const trace = "ip=198.41.0.4\n"
+	body := trace + strings.Repeat("\n", maxBody-len(trace))
+	plain := source(t, http.StatusOK, "198.41.0.4")
+	atLimit := source(t, http.StatusOK, body)
+	overLimit := source(t, http.StatusOK, body+"\n")
+	partial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(partial.Close)
+
+	if _, err := IPv4(t.Context(), http.DefaultClient, []string{plain, atLimit}); err != nil {
+		t.Fatalf("complete reply at the limit: %v", err)
+	}
+	for name, url := range map[string]string{"oversized": overLimit, "interrupted": partial.URL} {
+		got, err := IPv4(t.Context(), http.DefaultClient, []string{plain, url})
+		if err == nil || got.IsValid() {
+			t.Errorf("%s: accepted a partial source reply", name)
 		}
 	}
 }

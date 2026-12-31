@@ -109,9 +109,12 @@ func fetch(ctx context.Context, client *http.Client, source string) (string, err
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > maxBody {
+		return "", fmt.Errorf("address source reply exceeds %d bytes", maxBody)
 	}
 	return string(body), nil
 }
