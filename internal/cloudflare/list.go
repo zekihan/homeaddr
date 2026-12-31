@@ -125,6 +125,7 @@ func (c *Client) compare(
 		stale   []listItem
 		cursor  string
 	)
+	seen := make(map[string]struct{})
 	for {
 		query := url.Values{"per_page": {"500"}}
 		if cursor != "" {
@@ -142,9 +143,13 @@ func (c *Client) compare(
 				stale = append(stale, item)
 			}
 		}
-		if next == "" || len(items) == 0 {
+		if next == "" {
 			return present, stale, nil
 		}
+		if _, repeated := seen[next]; repeated {
+			return false, nil, errors.New("repeated cursor while reading IP list")
+		}
+		seen[next] = struct{}{}
 		cursor = next
 	}
 }
