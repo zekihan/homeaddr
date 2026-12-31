@@ -12,11 +12,12 @@ import (
 )
 
 type fakeAPI struct {
-	mu      sync.Mutex
-	kind    string
-	records []record
-	writes  []string
-	bodies  []map[string]any
+	mu           sync.Mutex
+	kind         string
+	records      []record
+	writes       []string
+	bodies       []map[string]any
+	rejectWrites bool
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +57,11 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.writes = append(f.writes, r.Method+" "+r.URL.Path)
 		f.bodies = append(f.bodies, body)
+		if f.rejectWrites {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"success":false}`)
+			return
+		}
 		reply(map[string]any{})
 	}
 }
@@ -176,7 +182,44 @@ func TestSyncAAAAStopsWhenTheHookFails(t *testing.T) {
 	}
 }
 
+func TestSyncAAAARefusesIncompleteRecords(t *testing.T) {
+	for name, existing := range map[string]record{
+		"missing content": {ID: "r1"},
+		"wrong family":    {ID: "r1", Content: "198.51.100.9"},
+		"missing ID":      {Content: "2001:db8::5"},
+	} {
+		api := &fakeAPI{records: []record{existing}}
+		announced := false
+		hook := func(netip.Addr) error {
+			announced = true
+			return nil
+		}
+		_, changed, err := client(t, api).SyncAAAA(
+			t.Context(), "example.com", "home.example.com", home, hook,
+		)
+		if err == nil || changed || announced || len(api.writes) > 0 {
+			t.Errorf("%s: changed=%v err=%v announced=%v writes=%v",
+				name, changed, err, announced, api.writes)
+		}
+	}
+}
+
 var home4 = netip.MustParseAddr("198.51.100.7")
+
+func TestSyncAReportsFailedCreate(t *testing.T) {
+	api := &fakeAPI{kind: "A", rejectWrites: true}
+	c := client(t, api)
+	_, changed, err := c.SyncA(t.Context(), "example.com", "home.example.com", home4)
+	if err == nil || changed || len(api.writes) != 1 {
+		t.Fatalf("changed=%v err=%v writes=%v", changed, err, api.writes)
+	}
+
+	api.rejectWrites = false
+	_, changed, err = c.SyncA(t.Context(), "example.com", "home.example.com", home4)
+	if err != nil || !changed || len(api.writes) != 2 {
+		t.Fatalf("retry changed=%v err=%v writes=%v", changed, err, api.writes)
+	}
+}
 
 func TestSyncAKeepsTheSameAddress(t *testing.T) {
 	api := &fakeAPI{kind: "A", records: []record{{ID: "r1", Content: "198.51.100.7"}}}
