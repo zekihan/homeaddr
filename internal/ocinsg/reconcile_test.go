@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/netip"
 	"testing"
+
+	"github.com/oracle/oci-go-sdk/v65/core"
 )
 
 type fake struct {
@@ -82,6 +84,32 @@ func TestReconcileLeavesAMatchingGroupAlone(t *testing.T) {
 	changed, err := Reconcile(t.Context(), api, Desired(home, 22, "homeaddr"))
 	if err != nil || changed || fmt.Sprint(api.calls) != "[list list]" {
 		t.Fatalf("changed=%v err=%v calls=%v", changed, err, api.calls)
+	}
+}
+
+func TestReconcileReplacesARuleWithRestrictedSourcePorts(t *testing.T) {
+	want := Desired(home, 22, "homeaddr")
+	item := core.SecurityRule{
+		Id:         new("limited"),
+		Direction:  core.SecurityRuleDirectionIngress,
+		Protocol:   new(want.Protocol),
+		Source:     new(want.Source),
+		SourceType: core.SecurityRuleSourceTypeCidrBlock,
+		TcpOptions: &core.TcpOptions{
+			DestinationPortRange: &core.PortRange{Min: new(want.PortMin), Max: new(want.PortMax)},
+			SourcePortRange:      &core.PortRange{Min: new(5000), Max: new(5010)},
+		},
+	}
+	api := &fake{rules: []Rule{fromOCI(item)}}
+	changed, err := Reconcile(t.Context(), api, want)
+	if err != nil || !changed || len(api.rules) != 1 || api.rules[0].ID != "new-1" {
+		t.Fatalf("changed=%v err=%v calls=%v", changed, err, api.calls)
+	}
+	for _, ports := range []*core.PortRange{nil, {Min: new(1), Max: new(65535)}} {
+		item.TcpOptions.SourcePortRange = ports
+		if !matches(fromOCI(item), want) {
+			t.Fatal("unrestricted source ports should match")
+		}
 	}
 }
 

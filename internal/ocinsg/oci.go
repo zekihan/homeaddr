@@ -101,9 +101,14 @@ func fromOCI(item core.SecurityRule) Rule {
 		Stateless:   item.IsStateless != nil && *item.IsStateless,
 		Description: deref(item.Description),
 	}
-	if item.TcpOptions != nil && item.TcpOptions.DestinationPortRange != nil {
-		rule.PortMin = derefInt(item.TcpOptions.DestinationPortRange.Min)
-		rule.PortMax = derefInt(item.TcpOptions.DestinationPortRange.Max)
+	if opts := item.TcpOptions; opts != nil {
+		if dst := opts.DestinationPortRange; dst != nil {
+			rule.PortMin = derefInt(dst.Min)
+			rule.PortMax = derefInt(dst.Max)
+		}
+		if src := opts.SourcePortRange; src != nil {
+			rule.SourcePortsRestricted = derefInt(src.Min) > 1 || derefInt(src.Max) < 65535
+		}
 	}
 	return rule
 }

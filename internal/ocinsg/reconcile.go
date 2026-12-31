@@ -11,15 +11,16 @@ import (
 
 // Rule is the part of an OCI security rule that reconciliation compares.
 type Rule struct {
-	ID          string
-	Ingress     bool
-	Protocol    string
-	Source      string
-	CIDRSource  bool
-	PortMin     int
-	PortMax     int
-	Stateless   bool
-	Description string
+	ID                    string
+	Ingress               bool
+	Protocol              string
+	Source                string
+	CIDRSource            bool
+	PortMin               int
+	PortMax               int
+	SourcePortsRestricted bool
+	Stateless             bool
+	Description           string
 }
 
 // Rules is the NSG API surface the reconciler needs.
@@ -48,6 +49,7 @@ func matches(rule, want Rule) bool {
 	return rule.Ingress == want.Ingress && rule.Protocol == want.Protocol &&
 		rule.Source == want.Source && rule.CIDRSource == want.CIDRSource &&
 		rule.PortMin == want.PortMin && rule.PortMax == want.PortMax &&
+		rule.SourcePortsRestricted == want.SourcePortsRestricted &&
 		rule.Stateless == want.Stateless
 }
 
